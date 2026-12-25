@@ -24,10 +24,14 @@ const config: CapacitorConfig = {
     errorPath: 'offline.html',
   },
   ios: {
-    // La page web n'a pas de marges pour l'encoche : on laisse iOS les poser.
-    contentInset: 'always',
-    // Permet au vault de reconnaître l'app dans ses journaux.
-    appendUserAgent: 'PhysalisApp',
+    // La page occupe tout l'écran et pose elle-même les marges de l'encoche et
+    // de la barre d'accueil. Posées par iOS (`always`), elles décalaient la
+    // barre du bas, qui bougeait au défilement.
+    contentInset: 'never',
+    // Permet au vault de reconnaître l'app. ⚠️ Le numéro est la version de la
+    // COQUE : à partir de 2, le vault sert une page bord à bord
+    // (physalis-vault, lib/app-shell.ts).
+    appendUserAgent: 'PhysalisApp/2',
   },
 };
 
