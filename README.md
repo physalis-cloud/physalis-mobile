@@ -14,6 +14,8 @@ Android suivra sur la même architecture.
   - `PhysalisAuth` (`ios/App/App/PhysalisAuthPlugin.swift`) reçoit de la page le
     jeton d'app (30 jours, propre à l'appareil) et le range dans le trousseau
     derrière Face ID. Contrat côté web : `lib/native-app.ts` du vault.
+    Il ouvre aussi la connexion Google / SSO dans la fenêtre de connexion
+    d'iOS (`signInWithBrowser`), que Google exige à la place d'une WebView.
   - `PrivacyLock` cache l'app dans le sélecteur d'apps et demande Face ID au
     lancement et après une minute en arrière-plan.
   - L'extension de remplissage automatique (`ios/App/AutoFill/`) lit ce même

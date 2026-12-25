@@ -1,11 +1,12 @@
+import AuthenticationServices
 import Capacitor
 import Foundation
 
 /// Plugin `PhysalisAuth` : reçoit le jeton d'app frappé par la page web.
 ///
-/// Contrat côté web : physalis-vault, lib/native-app.ts. Trois méthodes :
-/// getState, storeSession, signOut. Le natif ne fait AUCUN appel réseau : la
-/// page émet et révoque, sous sa session web.
+/// Contrat côté web : physalis-vault, lib/native-app.ts. Quatre méthodes :
+/// getState, storeSession, signOut, signInWithBrowser. Le natif ne fait AUCUN
+/// appel réseau : la page émet et révoque, sous sa session web.
 @objc(PhysalisAuthPlugin)
 public class PhysalisAuthPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "PhysalisAuthPlugin"
@@ -14,7 +15,12 @@ public class PhysalisAuthPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "getState", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "storeSession", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "signOut", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "signInWithBrowser", returnType: CAPPluginReturnPromise),
     ]
+
+    /// Fenêtre de connexion en cours : iOS la ferme si elle n'est pas retenue.
+    /// Lue et écrite sur le fil principal seulement.
+    private var loginSession: ASWebAuthenticationSession?
 
     /// Le plugin n'écoute que les pages de physalis.cloud. La WebView n'en
     /// charge pas d'autre (allowNavigation), mais un jeton d'accès au coffre
@@ -93,5 +99,67 @@ public class PhysalisAuthPlugin: CAPPlugin, CAPBridgedPlugin {
         // Plus aucune suggestion Physalis au-dessus du clavier.
         CredentialIdentities.clear()
         call.resolve()
+    }
+
+    /// Connexion Google / GitHub / Microsoft / SSO. Google refuse les WebView :
+    /// le parcours se joue dans la fenêtre de connexion d'iOS, qui rend un code
+    /// à usage unique. La page l'échange contre sa session (physalis-vault,
+    /// lib/native-login.ts) ; sans le secret PKCE gardé par la page, ce code ne
+    /// vaut rien.
+    @objc func signInWithBrowser(_ call: CAPPluginCall) {
+        guard fromTrustedPage(call) else { return }
+        // Même hôte que la page : la fenêtre ne sert pas à ouvrir autre chose.
+        guard let raw = call.getString("url"), let url = URL(string: raw),
+              url.scheme == "https", let host = url.host, host == pageURL()?.host
+        else {
+            call.reject("Invalid URL", "INVALID")
+            return
+        }
+        DispatchQueue.main.async { self.openLogin(url, for: call) }
+    }
+
+    private func openLogin(_ url: URL, for call: CAPPluginCall) {
+        guard loginSession == nil else {
+            call.reject("Sign-in already in progress", "BUSY")
+            return
+        }
+        let session = ASWebAuthenticationSession(
+            url: url,
+            callbackURLScheme: PhysalisConfig.loginCallbackScheme
+        ) { [weak self] callbackURL, error in
+            DispatchQueue.main.async {
+                // Déjà conclu (échec de start() ci-dessous) : une seule réponse.
+                guard let self = self, self.loginSession != nil else { return }
+                self.loginSession = nil
+                call.resolve(Self.loginResult(callbackURL, error))
+            }
+        }
+        session.presentationContextProvider = self
+        // Isolée de Safari : une session Physalis ou Google qui y serait ouverte
+        // ne doit pas pouvoir servir à obtenir un code, et rien n'y reste après.
+        session.prefersEphemeralWebBrowserSession = true
+        loginSession = session
+        if !session.start(), loginSession != nil {
+            loginSession = nil
+            call.reject("Cannot open the sign-in window", "UNAVAILABLE")
+        }
+    }
+
+    /// `{ code }`, ou `{ error }` (« cancelled » : fenêtre fermée).
+    private static func loginResult(_ url: URL?, _ error: Error?) -> [String: Any] {
+        if let error = error as? ASWebAuthenticationSessionError, error.code == .canceledLogin {
+            return ["error": "cancelled"]
+        }
+        let items = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+        if let code = items.first(where: { $0.name == "code" })?.value {
+            return ["code": code]
+        }
+        return ["error": items.first(where: { $0.name == "error" })?.value ?? "social_failed"]
+    }
+}
+
+extension PhysalisAuthPlugin: ASWebAuthenticationPresentationContextProviding {
+    public func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        bridge?.webView?.window ?? ASPresentationAnchor()
     }
 }
