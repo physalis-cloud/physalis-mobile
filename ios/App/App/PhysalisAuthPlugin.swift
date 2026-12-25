@@ -5,8 +5,9 @@ import Foundation
 /// Plugin `PhysalisAuth` : reçoit le jeton d'app frappé par la page web.
 ///
 /// Contrat côté web : physalis-vault, lib/native-app.ts. Quatre méthodes :
-/// getState, storeSession, signOut, signInWithBrowser. Le natif ne fait AUCUN
-/// appel réseau : la page émet et révoque, sous sa session web.
+/// getState, storeSession, signOut, signInWithBrowser. La page émet et révoque
+/// le jeton, sous sa session web ; le natif ne fait que le lier à la clé de
+/// l'appareil (DeviceKey) et rafraîchir les suggestions du clavier.
 @objc(PhysalisAuthPlugin)
 public class PhysalisAuthPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "PhysalisAuthPlugin"
@@ -54,10 +55,20 @@ public class PhysalisAuthPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve([
             "platform": "ios",
             "deviceId": SessionStore.deviceId(),
-            "issuedAt": meta.map { $0.issuedAt as Any } ?? NSNull(),
+            // nil = « frappe un jeton neuf » (nativeTokenNeedsRenewal).
+            "issuedAt": meta.flatMap { needsNewToken($0) ? nil : $0.issuedAt as Any } ?? NSNull(),
             "email": meta.map { $0.email as Any } ?? NSNull(),
             "tenantSlug": meta.map { $0.tenantSlug as Any } ?? NSNull(),
         ])
+    }
+
+    /// Jeton jamais lié à la clé de l'appareil (émis avant cette version, ou
+    /// réseau coupé à ce moment-là) : il ne donne pas accès aux passkeys et ne
+    /// peut plus être lié (2 minutes). On en demande un autre, sans attendre le
+    /// renouvellement quotidien — au plus toutes les 10 minutes.
+    private func needsNewToken(_ meta: SessionStore.Meta) -> Bool {
+        guard #available(iOS 17.0, *), DeviceKey.boundTokenIssuedAt != meta.issuedAt else { return false }
+        return Int(Date().timeIntervalSince1970) - meta.issuedAt > 600
     }
 
     @objc func storeSession(_ call: CAPPluginCall) {
@@ -83,7 +94,14 @@ public class PhysalisAuthPlugin: CAPPlugin, CAPBridgedPlugin {
             call.resolve()
             // Suggestions du clavier : le jeton est en clair ICI, sans Face ID
             // (il arrive de la page) — c'est le moment de rafraîchir la liste.
-            Task { await CredentialIdentities.sync(token: token) }
+            // Avant elles, la liaison à la clé de l'appareil : sans elle, pas de
+            // passkeys. Un échec n'empêche rien d'autre.
+            Task {
+                if #available(iOS 17.0, *), (try? await PhysalisAPI.bind(token: token)) != nil {
+                    DeviceKey.boundTokenIssuedAt = issuedAt
+                }
+                await CredentialIdentities.sync(token: token)
+            }
         } catch SessionStore.StoreError.passcodeNotSet {
             call.reject("A device passcode is required", "PASSCODE_NOT_SET")
         } catch {
@@ -94,6 +112,7 @@ public class PhysalisAuthPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func signOut(_ call: CAPPluginCall) {
         // Pas de garde d'origine : effacer ne divulgue rien.
         SessionStore.clear()
+        DeviceKey.clear()
         // Déconnexion : le prochain lancement repart du portail partagé.
         LastOrigin.forget()
         // Plus aucune suggestion Physalis au-dessus du clavier.

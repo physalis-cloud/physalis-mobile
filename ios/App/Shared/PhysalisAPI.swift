@@ -47,6 +47,9 @@ enum PhysalisAPI {
     enum APIError: Error {
         /// Jeton expiré ou révoqué : il faut rouvrir l'app.
         case unauthorized
+        /// Refus motivé du serveur, à distinguer d'une session expirée :
+        /// `not_bound`, `proof_…`, `excluded_credential`.
+        case refused(String)
         case http(Int)
         case invalidResponse
     }
@@ -172,7 +175,7 @@ enum PhysalisAPI {
         try await send(URLRequest(url: url), token: token)
     }
 
-    private static func send(_ base: URLRequest, token: String) async throws -> [String: Any] {
+    static func send(_ base: URLRequest, token: String) async throws -> [String: Any] {
         var request = base
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -184,6 +187,11 @@ enum PhysalisAPI {
         let session = URLSession(configuration: .ephemeral)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
+        if http.statusCode != 200,
+           let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String,
+           code == "not_bound" || code == "excluded_credential" || code.hasPrefix("proof_") {
+            throw APIError.refused(code)
+        }
         if http.statusCode == 401 { throw APIError.unauthorized }
         guard http.statusCode == 200 else { throw APIError.http(http.statusCode) }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {

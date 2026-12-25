@@ -14,6 +14,10 @@ import UIKit
 /// Même déroulé pour les codes à usage unique (iOS 18) : `mode` décide de ce
 /// qui est listé et de ce qui est rendu à iOS.
 ///
+/// Passkeys (iOS 17) : proposées avec les mots de passe quand le site en
+/// accepte (`passkeyRequest`), ou créées (`registration`). C'est le serveur qui
+/// signe (Shared/PasskeyAPI.swift).
+///
 /// Pas de débogueur sans Mac : toute erreur est AFFICHÉE dans l'extension,
 /// avec son code, pour être lue sur l'iPhone. Aucun mot de passe n'est
 /// journalisé ni conservé après la réponse.
@@ -23,8 +27,40 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     private enum Mode {
         case password
         case oneTimeCode
+        case passkeyRegistration
     }
 
+    /// Connexion par passkey demandée par le site.
+    private struct PasskeyRequest {
+        let rpId: String
+        let clientDataHash: Data
+        /// Passkeys que le site accepte ; vide = toutes celles du site.
+        let allowed: [Data]
+        /// Suggestion du clavier : passkey déjà choisie.
+        let chosen: Data?
+    }
+
+    /// Création d'une passkey demandée par le site.
+    private struct PasskeyRegistration {
+        let rpId: String
+        let userName: String
+        let userHandle: Data
+        let clientDataHash: Data
+        let excluded: [Data]
+        let supportsES256: Bool
+    }
+
+    private enum Section {
+        case search, passkeys, logins, newEntry, existingEntries
+    }
+
+    private var passkeyRequest: PasskeyRequest?
+    private var registration: PasskeyRegistration?
+    private var passkeys: [PhysalisAPI.Passkey] = []
+    /// Création : entrées du site auxquelles rattacher la passkey.
+    private var siteEntries: [PhysalisAPI.Item] = []
+    /// Création lancée : un second toucher en ferait une deuxième.
+    private var creating = false
     private var mode = Mode.password
     private var domain: String?
     private var token: String?
@@ -57,6 +93,49 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
 
     override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
         openList(for: serviceIdentifiers, mode: .password)
+    }
+
+    /// Le site accepte aussi une passkey : listée avec les mots de passe.
+    @available(iOS 17.0, *)
+    override func prepareCredentialList(
+        for serviceIdentifiers: [ASCredentialServiceIdentifier],
+        requestParameters: ASPasskeyCredentialRequestParameters
+    ) {
+        passkeyRequest = PasskeyRequest(
+            rpId: requestParameters.relyingPartyIdentifier,
+            clientDataHash: requestParameters.clientDataHash,
+            allowed: requestParameters.allowedCredentials,
+            chosen: nil
+        )
+        openList(for: serviceIdentifiers, mode: .password)
+    }
+
+    /// Le site propose de créer une passkey et Physalis a été choisi.
+    @available(iOS 17.0, *)
+    override func prepareInterface(forPasskeyRegistration registrationRequest: any ASCredentialRequest) {
+        guard let request = registrationRequest as? ASPasskeyCredentialRequest,
+              let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity else {
+            extensionContext.cancelRequest(withError: ASExtensionError(.failed))
+            return
+        }
+        var excluded: [Data] = []
+        if #available(iOS 18.0, *) {
+            excluded = (request.excludedCredentials ?? []).map(\.credentialID)
+        }
+        registration = PasskeyRegistration(
+            rpId: identity.relyingPartyIdentifier,
+            userName: identity.userName,
+            userHandle: identity.userHandle,
+            clientDataHash: request.clientDataHash,
+            excluded: excluded,
+            supportsES256: request.supportedAlgorithms.isEmpty
+                || request.supportedAlgorithms.contains { $0.rawValue == PhysalisAPI.passkeyAlgorithm }
+        )
+        mode = .passkeyRegistration
+        loadViewIfNeeded()
+        domain = identity.relyingPartyIdentifier
+        domainLabel.text = Text.newPasskey(identity.userName, identity.relyingPartyIdentifier)
+        requestUnlock()
     }
 
     /// Champ de code à usage unique : liste des codes du site.
@@ -103,6 +182,20 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
 
     @available(iOS 17.0, *)
     override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
+        if let request = credentialRequest as? ASPasskeyCredentialRequest,
+           let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity {
+            passkeyRequest = PasskeyRequest(
+                rpId: identity.relyingPartyIdentifier,
+                clientDataHash: request.clientDataHash,
+                allowed: [identity.credentialID],
+                chosen: identity.credentialID
+            )
+            loadViewIfNeeded()
+            domain = identity.relyingPartyIdentifier
+            domainLabel.text = domain
+            requestUnlock()
+            return
+        }
         var mode = Mode.password
         if #available(iOS 18.0, *), credentialRequest.type == .oneTimeCode { mode = .oneTimeCode }
         let identity = credentialRequest.credentialIdentity
@@ -163,7 +256,13 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
                 Task.detached(priority: .utility) {
                     await CredentialIdentities.sync(token: token)
                 }
-                await loadMatches()
+                if let chosen = passkeyRequest?.chosen {
+                    await signIn(with: chosen)
+                } else if mode == .passkeyRegistration {
+                    await loadSiteEntries()
+                } else {
+                    await loadMatches()
+                }
             case .missing:
                 setStatus(Text.notConnected, loading: false)
             case .canceled:
@@ -178,7 +277,21 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
 
     private func loadMatches() async {
         guard let token = token else { return }
-        guard let domain = domain else {
+        // Une panne des passkeys ne doit pas priver des mots de passe.
+        var passkeyFailure: String?
+        if let request = passkeyRequest {
+            setStatus(Text.loading, loading: true)
+            do {
+                passkeys = try await PhysalisAPI.passkeys(token: token).filter {
+                    $0.rpId == request.rpId
+                        && (request.allowed.isEmpty || request.allowed.contains($0.credentialId))
+                }
+            } catch {
+                passkeyFailure = Text.describe(error)
+            }
+            tableView.reloadData()
+        }
+        guard let domain = domain ?? passkeyRequest?.rpId else {
             setStatus(Text.searchHint, loading: false)
             return
         }
@@ -194,7 +307,8 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
                 // Suggestion périmée (entrée supprimée ou déplacée) : on
                 // retombe sur la liste du site.
             }
-            setStatus(matches.isEmpty ? noMatchText(domain) : nil, loading: false)
+            let empty = matches.isEmpty && passkeys.isEmpty
+            setStatus(passkeyFailure ?? (empty ? noMatchText(domain) : nil), loading: false)
         } catch {
             setStatus(Text.describe(error), loading: false)
         }
@@ -206,7 +320,12 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         setStatus(Text.loading, loading: true)
         do {
             let items = try await PhysalisAPI.items(token: token)
-            inventory = mode == .oneTimeCode ? items.filter(\.hasTotp) : items
+            switch mode {
+            case .password: inventory = items
+            case .oneTimeCode: inventory = items.filter(\.hasTotp)
+            // Passkeys : coffre personnel seulement.
+            case .passkeyRegistration: inventory = items.filter(\.isPersonal)
+            }
             setStatus(nil, loading: false)
         } catch {
             setStatus(Text.describe(error), loading: false)
@@ -236,6 +355,90 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
                     complete(with: credential)
                 } else {
                     setStatus(Text.unavailable, loading: false)
+                }
+            } catch {
+                setStatus(Text.describe(error), loading: false)
+            }
+        }
+    }
+
+    // MARK: - Passkeys
+
+    private func signIn(with credentialId: Data) async {
+        guard #available(iOS 17.0, *), let token = token, let request = passkeyRequest else { return }
+        setStatus(Text.loading, loading: true)
+        do {
+            let result = try await PhysalisAPI.assertPasskey(
+                credentialId: credentialId,
+                rpId: request.rpId,
+                clientDataHash: request.clientDataHash,
+                token: token
+            )
+            await extensionContext.completeAssertionRequest(using: ASPasskeyAssertionCredential(
+                userHandle: result.userHandle,
+                relyingParty: request.rpId,
+                signature: result.signature,
+                clientDataHash: request.clientDataHash,
+                authenticatorData: result.authenticatorData,
+                credentialID: credentialId
+            ))
+        } catch PhysalisAPI.APIError.http(404) {
+            setStatus(Text.passkeyGone, loading: false)
+        } catch {
+            setStatus(Text.describe(error), loading: false)
+        }
+    }
+
+    private func loadSiteEntries() async {
+        guard let registration = registration else { return }
+        guard registration.supportsES256 else {
+            setStatus(Text.unsupportedAlgorithm, loading: false)
+            return
+        }
+        await loadInventoryIfNeeded()
+        siteEntries = (inventory ?? []).filter {
+            $0.domain == registration.rpId || $0.domain.hasSuffix("." + registration.rpId)
+        }
+        tableView.reloadData()
+    }
+
+    /// `entry` nil : nouvelle entrée au nom du site.
+    private func createPasskey(in entry: PhysalisAPI.Item?) {
+        guard #available(iOS 17.0, *), let token = token, let registration = registration,
+              registration.supportsES256, !creating else { return }
+        creating = true
+        setStatus(Text.loading, loading: true)
+        Task {
+            defer { creating = false }
+            do {
+                let created = try await PhysalisAPI.createPasskey(
+                    rpId: registration.rpId,
+                    userName: registration.userName,
+                    userHandle: registration.userHandle,
+                    clientDataHash: registration.clientDataHash,
+                    excluded: registration.excluded,
+                    entryId: entry?.id,
+                    token: token
+                )
+                await CredentialIdentities.add(PhysalisAPI.Passkey(
+                    credentialId: created.credentialId,
+                    rpId: registration.rpId,
+                    userHandle: registration.userHandle,
+                    userName: registration.userName,
+                    entryName: entry?.title ?? registration.rpId
+                ))
+                await extensionContext.completeRegistrationRequest(using: ASPasskeyRegistrationCredential(
+                    relyingParty: registration.rpId,
+                    clientDataHash: registration.clientDataHash,
+                    credentialID: created.credentialId,
+                    attestationObject: created.attestationObject
+                ))
+            } catch PhysalisAPI.APIError.refused("excluded_credential") {
+                // Le site sait déjà que ce compte a une passkey ici.
+                if #available(iOS 18.0, *) {
+                    extensionContext.cancelRequest(withError: ASExtensionError(.matchedExcludedCredential))
+                } else {
+                    setStatus(Text.passkeyExists, loading: false)
                 }
             } catch {
                 setStatus(Text.describe(error), loading: false)
@@ -275,15 +478,35 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
 
     // MARK: - Liste
 
-    func numberOfSections(in tableView: UITableView) -> Int { 1 }
+    private var sections: [Section] {
+        if isSearching { return [.search] }
+        if mode == .passkeyRegistration {
+            // Rien à toucher tant que le jeton n'est pas lu.
+            return token == nil || registration?.supportsES256 != true ? [] : [.newEntry, .existingEntries]
+        }
+        return [.passkeys, .logins]
+    }
+
+    func numberOfSections(in tableView: UITableView) -> Int { sections.count }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        isSearching ? searchResults.count : matches.count
+        switch sections[section] {
+        case .search: return searchResults.count
+        case .passkeys: return passkeys.count
+        case .logins: return matches.count
+        case .newEntry: return 1
+        case .existingEntries: return siteEntries.count
+        }
     }
 
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        if isSearching { return searchResults.isEmpty ? nil : Text.searchSection }
-        return matches.isEmpty ? nil : Text.matchSection
+        switch sections[section] {
+        case .search: return searchResults.isEmpty ? nil : Text.searchSection
+        case .passkeys: return passkeys.isEmpty ? nil : Text.passkeySection
+        case .logins: return matches.isEmpty ? nil : Text.matchSection
+        case .newEntry: return nil
+        case .existingEntries: return siteEntries.isEmpty ? nil : Text.existingSection
+        }
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -291,29 +514,50 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
             ?? UITableViewCell(style: .subtitle, reuseIdentifier: "cell")
         let title: String
         let subtitle: String
-        if isSearching {
-            let item = searchResults[indexPath.row]
-            title = item.title
-            subtitle = item.subtitle
-        } else {
-            let credential = matches[indexPath.row]
-            title = credential.title
-            subtitle = credential.subtitle
+        var icon = mode == .oneTimeCode ? "lock.shield.fill" : "key.fill"
+        switch sections[indexPath.section] {
+        case .search:
+            title = searchResults[indexPath.row].title
+            subtitle = searchResults[indexPath.row].subtitle
+        case .passkeys:
+            title = passkeys[indexPath.row].userName
+            subtitle = "\(Text.passkey) · \(passkeys[indexPath.row].entryName)"
+            icon = "person.badge.key.fill"
+        case .logins:
+            title = matches[indexPath.row].title
+            subtitle = matches[indexPath.row].subtitle
+        case .newEntry:
+            title = Text.newEntry
+            subtitle = registration?.rpId ?? ""
+            icon = "plus.circle.fill"
+        case .existingEntries:
+            title = siteEntries[indexPath.row].title
+            subtitle = siteEntries[indexPath.row].subtitle
         }
         cell.textLabel?.text = title
         cell.detailTextLabel?.text = subtitle
         cell.detailTextLabel?.textColor = .secondaryLabel
-        cell.imageView?.image = UIImage(systemName: mode == .oneTimeCode ? "lock.shield.fill" : "key.fill")
+        cell.imageView?.image = UIImage(systemName: icon)
         cell.imageView?.tintColor = .systemOrange
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        if isSearching {
+        switch sections[indexPath.section] {
+        case .search where mode == .passkeyRegistration:
+            createPasskey(in: searchResults[indexPath.row])
+        case .search:
             choose(searchResults[indexPath.row])
-        } else {
+        case .passkeys:
+            let credentialId = passkeys[indexPath.row].credentialId
+            Task { await signIn(with: credentialId) }
+        case .logins:
             complete(with: matches[indexPath.row])
+        case .newEntry:
+            createPasskey(in: nil)
+        case .existingEntries:
+            createPasskey(in: siteEntries[indexPath.row])
         }
     }
 
@@ -322,7 +566,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
         guard token != nil else { return }
         if !isSearching {
-            setStatus(matches.isEmpty && domain != nil ? noMatchText(domain ?? "") : nil, loading: false)
+            setStatus(mode != .passkeyRegistration && matches.isEmpty && passkeys.isEmpty && domain != nil ? noMatchText(domain ?? "") : nil, loading: false)
             tableView.reloadData()
             return
         }
@@ -471,8 +715,47 @@ private enum Text {
              "Ningún código de verificación para \(domain). Use la búsqueda.")
     }
 
+    static var passkey: String { pick("Clé d'accès", "Passkey", "Clave de acceso") }
+    static var passkeySection: String { pick("Clés d'accès", "Passkeys", "Claves de acceso") }
+    static var newEntry: String { pick("Créer dans une nouvelle entrée", "Create in a new entry", "Crear en una entrada nueva") }
+    static var existingSection: String { pick("Ou ajouter à une entrée", "Or add to an entry", "O añadir a una entrada") }
+
+    static func newPasskey(_ user: String, _ site: String) -> String {
+        pick("Nouvelle clé d'accès · \(user) · \(site)",
+             "New passkey · \(user) · \(site)",
+             "Nueva clave de acceso · \(user) · \(site)")
+    }
+
+    static var passkeyGone: String {
+        pick("Cette clé d'accès n'est plus dans Physalis.",
+             "This passkey is no longer in Physalis.",
+             "Esta clave de acceso ya no está en Physalis.")
+    }
+
+    static var passkeyExists: String {
+        pick("Physalis a déjà une clé d'accès pour ce compte.",
+             "Physalis already has a passkey for this account.",
+             "Physalis ya tiene una clave de acceso para esta cuenta.")
+    }
+
+    static var unsupportedAlgorithm: String {
+        pick("Ce site demande un type de clé d'accès que Physalis ne gère pas.",
+             "This site requires a passkey type Physalis does not support.",
+             "Este sitio exige un tipo de clave de acceso que Physalis no admite.")
+    }
+
     static func describe(_ error: Error) -> String {
         switch error {
+        case PhysalisAPI.APIError.refused("not_bound"):
+            return pick("Clés d'accès pas encore activées sur cet iPhone : ouvrez l'app Physalis, puis réessayez.",
+                        "Passkeys are not enabled on this iPhone yet: open the Physalis app, then try again.",
+                        "Las claves de acceso aún no están activadas en este iPhone: abra la app Physalis e inténtelo de nuevo.")
+        case PhysalisAPI.APIError.refused("proof_expired"):
+            return pick("L'heure de l'iPhone est décalée. Réglez-la sur automatique, puis réessayez.",
+                        "The iPhone clock is off. Set it to automatic, then try again.",
+                        "La hora del iPhone no es correcta. Póngala en automático e inténtelo de nuevo.")
+        case PhysalisAPI.APIError.refused(let code):
+            return pick("Refusé par Physalis (\(code)).", "Refused by Physalis (\(code)).", "Rechazado por Physalis (\(code)).")
         case PhysalisAPI.APIError.unauthorized:
             return pick("Session expirée : ouvrez l'app Physalis pour la renouveler.",
                         "Session expired: open the Physalis app to renew it.",

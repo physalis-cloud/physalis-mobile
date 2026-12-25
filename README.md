@@ -23,6 +23,10 @@ Android suivra sur la même architecture.
     (`/api/plugin/match`) et une recherche dans l'inventaire sans secret
     (`/api/plugin/items`). À activer sur l'iPhone : Réglages → Général →
     Remplissage automatique et mots de passe → Physalis.
+  - Clés d'accès (passkeys des sites, iOS 17+) : création et connexion par
+    l'extension. Le serveur signe, la clé privée n'arrive pas sur l'iPhone.
+    Chaque appel porte une preuve signée par une clé de la Secure Enclave
+    (`DeviceKey`), liée au jeton par l'app dès son émission.
   - Codes de validation (2FA des sites, iOS 18+) : l'extension les propose
     comme les mots de passe. Un lien `otpauth://` ou un QR code lu par
     l'appareil photo ouvre `CodeSetupViewController`, qui l'ajoute à une entrée

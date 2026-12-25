@@ -45,18 +45,22 @@ enum CredentialIdentities {
                 recordIdentifier: recordIdentifier(id: item.id, domain: item.domain)
             )
         }
-        // iOS 18 : les codes à usage unique ont leurs propres suggestions. Une
-        // seule liste pour les deux, l'appel remplace TOUT ce qui était inscrit.
-        if #available(iOS 18.0, *) {
-            let codes = items.filter(\.hasTotp).map { item in
-                ASOneTimeCodeCredentialIdentity(
-                    serviceIdentifier: ASCredentialServiceIdentifier(identifier: item.domain, type: .domain),
-                    label: item.user ?? item.title,
-                    recordIdentifier: recordIdentifier(id: item.id, domain: item.domain)
-                )
-            }
+        // iOS 17 : passkeys ; iOS 18 : codes à usage unique. Une seule liste pour
+        // tout, l'appel remplace TOUT ce qui était inscrit.
+        if #available(iOS 17.0, *) {
             var all: [any ASCredentialIdentity] = passwords
-            all.append(contentsOf: codes as [any ASCredentialIdentity])
+            // Jeton pas encore lié à l'appareil : pas de passkeys, le reste passe.
+            let passkeys = (try? await PhysalisAPI.passkeys(token: token)) ?? []
+            all.append(contentsOf: passkeys.map { identity(of: $0) as any ASCredentialIdentity })
+            if #available(iOS 18.0, *) {
+                all.append(contentsOf: items.filter(\.hasTotp).map { item in
+                    ASOneTimeCodeCredentialIdentity(
+                        serviceIdentifier: ASCredentialServiceIdentifier(identifier: item.domain, type: .domain),
+                        label: item.user ?? item.title,
+                        recordIdentifier: recordIdentifier(id: item.id, domain: item.domain)
+                    ) as any ASCredentialIdentity
+                })
+            }
             try? await ASCredentialIdentityStore.shared.replaceCredentialIdentities(all)
             return
         }
@@ -65,6 +69,25 @@ enum CredentialIdentities {
                 continuation.resume()
             }
         }
+    }
+
+    /// Passkey qui vient d'être créée : proposable tout de suite, sans attendre
+    /// la prochaine synchronisation.
+    @available(iOS 17.0, *)
+    static func add(_ passkey: PhysalisAPI.Passkey) async {
+        guard await isEnabled() else { return }
+        try? await ASCredentialIdentityStore.shared.saveCredentialIdentities([identity(of: passkey)])
+    }
+
+    @available(iOS 17.0, *)
+    private static func identity(of passkey: PhysalisAPI.Passkey) -> ASPasskeyCredentialIdentity {
+        ASPasskeyCredentialIdentity(
+            relyingPartyIdentifier: passkey.rpId,
+            userName: passkey.userName,
+            credentialID: passkey.credentialId,
+            userHandle: passkey.userHandle,
+            recordIdentifier: nil
+        )
     }
 
     static func clear() {
