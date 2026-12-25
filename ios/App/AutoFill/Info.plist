@@ -33,10 +33,12 @@
 		<string>$(PRODUCT_MODULE_NAME).CredentialProviderViewController</string>
 		<key>NSExtensionAttributes</key>
 		<dict>
-			<!-- iOS 17+ : ce que l'extension sait fournir. -->
+			<!-- iOS 17+ : ce que l'extension sait fournir (codes : iOS 18+). -->
 			<key>ASCredentialProviderExtensionCapabilities</key>
 			<dict>
 				<key>ProvidesPasswords</key>
+				<true/>
+				<key>ProvidesOneTimeCodes</key>
 				<true/>
 			</dict>
 			<!-- Pas d'écran de réglage à l'activation dans Réglages. -->

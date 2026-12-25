@@ -6,8 +6,8 @@ import Foundation
 ///
 /// iOS n'interroge pas l'extension à ce moment-là : il lit une liste que l'app
 /// lui a remise À L'AVANCE (`ASCredentialIdentityStore`). Elle ne contient que
-/// des couples domaine + identifiant, JAMAIS de mot de passe — celui-ci n'est
-/// demandé à `/api/plugin/match` qu'au toucher d'une suggestion, après Face ID.
+/// des couples domaine + identifiant, JAMAIS de mot de passe ni de secret 2FA —
+/// ils ne sont demandés à `/api/plugin/match` qu'au toucher d'une suggestion, après Face ID.
 ///
 /// Alimentée par l'inventaire sans secret (`/api/plugin/items`) :
 ///   - par l'app, quand la page lui remet un jeton (connexion, puis au plus
@@ -36,7 +36,7 @@ enum CredentialIdentities {
     static func sync(token: String) async {
         guard await isEnabled() else { return }
         guard let items = try? await PhysalisAPI.items(token: token) else { return }
-        let identities = items.map { item in
+        let passwords = items.map { item in
             ASPasswordCredentialIdentity(
                 serviceIdentifier: ASCredentialServiceIdentifier(identifier: item.domain, type: .domain),
                 // Sans identifiant connu (Services, comptes de projet), le nom
@@ -45,8 +45,23 @@ enum CredentialIdentities {
                 recordIdentifier: recordIdentifier(id: item.id, domain: item.domain)
             )
         }
+        // iOS 18 : les codes à usage unique ont leurs propres suggestions. Une
+        // seule liste pour les deux, l'appel remplace TOUT ce qui était inscrit.
+        if #available(iOS 18.0, *) {
+            let codes = items.filter(\.hasTotp).map { item in
+                ASOneTimeCodeCredentialIdentity(
+                    serviceIdentifier: ASCredentialServiceIdentifier(identifier: item.domain, type: .domain),
+                    label: item.user ?? item.title,
+                    recordIdentifier: recordIdentifier(id: item.id, domain: item.domain)
+                )
+            }
+            var all: [any ASCredentialIdentity] = passwords
+            all.append(contentsOf: codes as [any ASCredentialIdentity])
+            try? await ASCredentialIdentityStore.shared.replaceCredentialIdentities(all)
+            return
+        }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            ASCredentialIdentityStore.shared.replaceCredentialIdentities(with: identities) { _, _ in
+            ASCredentialIdentityStore.shared.replaceCredentialIdentities(with: passwords) { _, _ in
                 continuation.resume()
             }
         }

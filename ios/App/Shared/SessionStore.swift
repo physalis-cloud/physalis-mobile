@@ -105,7 +105,8 @@ enum SessionStore {
     }
 
     /// Lit le jeton : déclenche Face ID (ou le code). Utilisé par l'extension
-    /// de remplissage, jamais par l'app. À appeler HORS du fil principal.
+    /// de remplissage et, dans l'app, par le seul écran d'ajout d'un code 2FA
+    /// (CodeSetupViewController) — jamais pour la page. À appeler HORS du fil principal.
     static func readToken(reason: String) -> TokenRead {
         let context = LAContext()
         context.localizedReason = reason

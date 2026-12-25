@@ -4,17 +4,22 @@ import Foundation
 /// que l'extension navigateur :
 ///   - GET /api/plugin/match?domain= : identifiants AVEC mot de passe, pour un
 ///     domaine (une ligne d'audit par appel côté serveur) ;
-///   - GET /api/plugin/items : inventaire SANS secret, pour la recherche.
+///   - GET /api/plugin/items : inventaire SANS secret, pour la recherche ;
+///   - POST /api/plugin/totp : ajoute la 2FA d'un site à une entrée du coffre
+///     personnel (lien otpauth://, cf. App/CodeSetupViewController.swift).
 /// Aucune valeur n'est journalisée ni mise en cache.
 enum PhysalisAPI {
 
-    /// Un identifiant prêt à remplir.
+    /// Un identifiant prêt à remplir. Porte un mot de passe, un code à usage
+    /// unique, ou les deux.
     struct Credential {
         let id: String
         let title: String
         let subtitle: String
         let user: String
+        /// Vide si l'entrée n'a qu'une 2FA.
         let password: String
+        let totp: TOTP?
     }
 
     /// Une ligne de l'inventaire : de quoi l'afficher et la retrouver dans
@@ -28,6 +33,15 @@ enum PhysalisAPI {
         /// (celui des Services et comptes de projet est chiffré avec le mot
         /// de passe et n'est pas dans l'inventaire).
         let user: String?
+        let hasTotp: Bool
+        /// Coffre personnel : le seul où `addTotp` sait écrire.
+        let isPersonal: Bool
+    }
+
+    enum TotpOutcome {
+        case saved
+        /// L'entrée a déjà une 2FA : rien n'a été écrit sans `replace`.
+        case alreadyExists
     }
 
     enum APIError: Error {
@@ -51,15 +65,18 @@ enum PhysalisAPI {
         for entry in json["vault"] as? [[String: Any]] ?? [] {
             // Connexion tierce (« se connecter avec Google ») : rien à remplir.
             if let signInWith = entry["signInWith"] as? String, !signInWith.isEmpty { continue }
-            guard let id = entry["id"] as? String,
-                  let password = entry["password"] as? String, !password.isEmpty else { continue }
+            guard let id = entry["id"] as? String else { continue }
+            let password = entry["password"] as? String ?? ""
+            let totp = readTotp(entry)
+            if password.isEmpty && totp == nil { continue }
             let user = entry["username"] as? String ?? ""
             out.append(Credential(
                 id: id,
                 title: entry["name"] as? String ?? user,
                 subtitle: user,
                 user: user,
-                password: password
+                password: password,
+                totp: totp
             ))
         }
         for key in ["services", "accounts"] {
@@ -73,7 +90,8 @@ enum PhysalisAPI {
                     title: entry["name"] as? String ?? user,
                     subtitle: project.isEmpty ? user : "\(user) · \(project)",
                     user: user,
-                    password: password
+                    password: password,
+                    totp: nil
                 ))
             }
         }
@@ -96,7 +114,9 @@ enum PhysalisAPI {
                 title: entry["name"] as? String ?? domain,
                 subtitle: username ?? domain,
                 domain: domain,
-                user: (username?.isEmpty ?? true) ? nil : username
+                user: (username?.isEmpty ?? true) ? nil : username,
+                hasTotp: entry["hasTotp"] as? Bool ?? false,
+                isPersonal: entry["target"] as? String == "personal"
             ))
         }
         for key in ["services", "accounts"] {
@@ -108,17 +128,52 @@ enum PhysalisAPI {
                     title: entry["name"] as? String ?? domain,
                     subtitle: entry["projectName"] as? String ?? domain,
                     domain: domain,
-                    user: nil
+                    user: nil,
+                    hasTotp: false,
+                    isPersonal: false
                 ))
             }
         }
         return out
     }
 
+    /// Enregistre l'adresse otpauth:// (elle CONTIENT le secret : corps de la
+    /// requête, jamais dans l'URL) sur une entrée du coffre personnel.
+    static func addTotp(otpauth: String, to id: String, replace: Bool, token: String) async throws -> TotpOutcome {
+        var request = URLRequest(url: PhysalisConfig.baseURL.appendingPathComponent("api/plugin/totp"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "id": id, "otpauth": otpauth, "replace": replace,
+        ] as [String: Any])
+        do {
+            _ = try await send(request, token: token)
+            return .saved
+        } catch APIError.http(409) {
+            return .alreadyExists
+        }
+    }
+
+    private static func readTotp(_ entry: [String: Any]) -> TOTP? {
+        guard let secret = entry["totpSecret"] as? String, !secret.isEmpty else { return nil }
+        // Absent = réglages par défaut (SHA1, 6 chiffres, 30 s).
+        let options = entry["totpOptions"] as? [String: Any]
+        return TOTP(
+            secret: secret,
+            algorithm: options?["algorithm"] as? String,
+            digits: options?["digits"] as? Int,
+            period: options?["period"] as? Int
+        )
+    }
+
     // MARK: - HTTP
 
     private static func get(_ url: URL, token: String) async throws -> [String: Any] {
-        var request = URLRequest(url: url)
+        try await send(URLRequest(url: url), token: token)
+    }
+
+    private static func send(_ base: URLRequest, token: String) async throws -> [String: Any] {
+        var request = base
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.cachePolicy = .reloadIgnoringLocalCacheData

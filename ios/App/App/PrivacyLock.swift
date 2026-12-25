@@ -15,6 +15,11 @@ final class PrivacyLock {
     private var locked = false
     private var authenticating = false
 
+    /// Appelé chaque fois que l'app est visible et déverrouillée : rien de
+    /// sensible ne se présente avant (un écran présenté passerait DEVANT le
+    /// cache, simple vue de la fenêtre).
+    var onUnlocked: (() -> Void)?
+
     init(window: UIWindow) {
         self.window = window
     }
@@ -115,6 +120,7 @@ final class PrivacyLock {
         guard !locked else { return }
         cover?.removeFromSuperview()
         cover = nil
+        onUnlocked?()
     }
 }
 

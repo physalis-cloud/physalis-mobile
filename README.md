@@ -23,6 +23,12 @@ Android suivra sur la même architecture.
     (`/api/plugin/match`) et une recherche dans l'inventaire sans secret
     (`/api/plugin/items`). À activer sur l'iPhone : Réglages → Général →
     Remplissage automatique et mots de passe → Physalis.
+  - Codes de validation (2FA des sites, iOS 18+) : l'extension les propose
+    comme les mots de passe. Un lien `otpauth://` ou un QR code lu par
+    l'appareil photo ouvre `CodeSetupViewController`, qui l'ajoute à une entrée
+    du coffre personnel (`/api/plugin/totp`). À activer au même endroit :
+    « Configurer les codes dans ». Ce lien contient un secret : il est traité
+    en natif et ne passe jamais par la page web.
 - **Pas de Mac requis** : le projet Xcode est décrit dans `ios/App/project.yml`
   ([XcodeGen](https://github.com/yonaskolb/XcodeGen)) et généré par la CI, qui
   compile, signe et envoie sur TestFlight (`.github/workflows/ios-testflight.yml`)

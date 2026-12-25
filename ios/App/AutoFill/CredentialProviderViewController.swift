@@ -11,12 +11,21 @@ import UIKit
 /// 3. Recherche libre dans l'inventaire sans secret (`/api/plugin/items`) ;
 ///    le mot de passe n'est demandé qu'au choix d'une ligne.
 ///
+/// Même déroulé pour les codes à usage unique (iOS 18) : `mode` décide de ce
+/// qui est listé et de ce qui est rendu à iOS.
+///
 /// Pas de débogueur sans Mac : toute erreur est AFFICHÉE dans l'extension,
 /// avec son code, pour être lue sur l'iPhone. Aucun mot de passe n'est
 /// journalisé ni conservé après la réponse.
 class CredentialProviderViewController: ASCredentialProviderViewController,
     UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate {
 
+    private enum Mode {
+        case password
+        case oneTimeCode
+    }
+
+    private var mode = Mode.password
     private var domain: String?
     private var token: String?
     private var matches: [PhysalisAPI.Credential] = []
@@ -47,6 +56,17 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     }
 
     override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
+        openList(for: serviceIdentifiers, mode: .password)
+    }
+
+    /// Champ de code à usage unique : liste des codes du site.
+    @available(iOS 18.0, *)
+    override func prepareOneTimeCodeCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
+        openList(for: serviceIdentifiers, mode: .oneTimeCode)
+    }
+
+    private func openList(for serviceIdentifiers: [ASCredentialServiceIdentifier], mode: Mode) {
+        self.mode = mode
         loadViewIfNeeded()
         domain = serviceIdentifiers.lazy.compactMap(Self.host(of:)).first
         domainLabel.text = domain ?? Text.noDomain
@@ -57,6 +77,16 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     /// impossible de le lire sans interface, on demande donc à iOS de l'ouvrir
     /// (il rappelle alors `prepareInterfaceToProvideCredential`).
     override func provideCredentialWithoutUserInteraction(for credentialIdentity: ASPasswordCredentialIdentity) {
+        requireInteraction()
+    }
+
+    /// iOS 17+ appelle cette variante, pour les mots de passe comme pour les codes.
+    @available(iOS 17.0, *)
+    override func provideCredentialWithoutUserInteraction(for credentialRequest: any ASCredentialRequest) {
+        requireInteraction()
+    }
+
+    private func requireInteraction() {
         extensionContext.cancelRequest(withError: NSError(
             domain: ASExtensionErrorDomain,
             code: ASExtensionError.userInteractionRequired.rawValue
@@ -64,12 +94,29 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     }
 
     override func prepareInterfaceToProvideCredential(for credentialIdentity: ASPasswordCredentialIdentity) {
+        openSuggestion(
+            recordIdentifier: credentialIdentity.recordIdentifier,
+            service: credentialIdentity.serviceIdentifier,
+            mode: .password
+        )
+    }
+
+    @available(iOS 17.0, *)
+    override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
+        var mode = Mode.password
+        if #available(iOS 18.0, *), credentialRequest.type == .oneTimeCode { mode = .oneTimeCode }
+        let identity = credentialRequest.credentialIdentity
+        openSuggestion(recordIdentifier: identity.recordIdentifier, service: identity.serviceIdentifier, mode: mode)
+    }
+
+    private func openSuggestion(recordIdentifier: String?, service: ASCredentialServiceIdentifier, mode: Mode) {
+        self.mode = mode
         loadViewIfNeeded()
-        if let record = CredentialIdentities.parse(recordIdentifier: credentialIdentity.recordIdentifier) {
+        if let record = CredentialIdentities.parse(recordIdentifier: recordIdentifier) {
             domain = record.domain
             pendingRecordId = record.id
         } else {
-            domain = credentialIdentity.serviceIdentifier.identifier.lowercased()
+            domain = service.identifier.lowercased()
         }
         domainLabel.text = domain
         requestUnlock()
@@ -137,7 +184,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         }
         setStatus(Text.loading, loading: true)
         do {
-            matches = try await PhysalisAPI.match(domain: domain, token: token)
+            matches = try await PhysalisAPI.match(domain: domain, token: token).filter(isUsable)
             if let wanted = pendingRecordId {
                 pendingRecordId = nil
                 if let credential = matches.first(where: { $0.id == wanted }) {
@@ -147,7 +194,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
                 // Suggestion périmée (entrée supprimée ou déplacée) : on
                 // retombe sur la liste du site.
             }
-            setStatus(matches.isEmpty ? Text.noMatch(domain) : nil, loading: false)
+            setStatus(matches.isEmpty ? noMatchText(domain) : nil, loading: false)
         } catch {
             setStatus(Text.describe(error), loading: false)
         }
@@ -158,7 +205,8 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         guard inventory == nil, let token = token else { return }
         setStatus(Text.loading, loading: true)
         do {
-            inventory = try await PhysalisAPI.items(token: token)
+            let items = try await PhysalisAPI.items(token: token)
+            inventory = mode == .oneTimeCode ? items.filter(\.hasTotp) : items
             setStatus(nil, loading: false)
         } catch {
             setStatus(Text.describe(error), loading: false)
@@ -184,7 +232,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         Task {
             do {
                 let found = try await PhysalisAPI.match(domain: item.domain, token: token)
-                if let credential = found.first(where: { $0.id == item.id }) {
+                if let credential = found.first(where: { $0.id == item.id && isUsable($0) }) {
                     complete(with: credential)
                 } else {
                     setStatus(Text.unavailable, loading: false)
@@ -195,7 +243,25 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         }
     }
 
+    private func isUsable(_ credential: PhysalisAPI.Credential) -> Bool {
+        mode == .oneTimeCode ? credential.totp != nil : !credential.password.isEmpty
+    }
+
+    private func noMatchText(_ domain: String) -> String {
+        mode == .oneTimeCode ? Text.noCode(domain) : Text.noMatch(domain)
+    }
+
     private func complete(with credential: PhysalisAPI.Credential) {
+        if mode == .oneTimeCode {
+            // Calculé au dernier moment : un code ne vit que quelques secondes.
+            if #available(iOS 18.0, *), let totp = credential.totp {
+                extensionContext.completeOneTimeCodeRequest(
+                    using: ASOneTimeCodeCredential(code: totp.code()),
+                    completionHandler: nil
+                )
+            }
+            return
+        }
         let selected = ASPasswordCredential(user: credential.user, password: credential.password)
         extensionContext.completeRequest(withSelectedCredential: selected, completionHandler: nil)
     }
@@ -237,7 +303,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         cell.textLabel?.text = title
         cell.detailTextLabel?.text = subtitle
         cell.detailTextLabel?.textColor = .secondaryLabel
-        cell.imageView?.image = UIImage(systemName: "key.fill")
+        cell.imageView?.image = UIImage(systemName: mode == .oneTimeCode ? "lock.shield.fill" : "key.fill")
         cell.imageView?.tintColor = .systemOrange
         return cell
     }
@@ -256,7 +322,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
         guard token != nil else { return }
         if !isSearching {
-            setStatus(matches.isEmpty && domain != nil ? Text.noMatch(domain ?? "") : nil, loading: false)
+            setStatus(matches.isEmpty && domain != nil ? noMatchText(domain ?? "") : nil, loading: false)
             tableView.reloadData()
             return
         }
@@ -397,6 +463,12 @@ private enum Text {
         pick("Aucun identifiant pour \(domain). Utilisez la recherche.",
              "No login for \(domain). Use search.",
              "Ningún acceso para \(domain). Use la búsqueda.")
+    }
+
+    static func noCode(_ domain: String) -> String {
+        pick("Aucun code de validation pour \(domain). Utilisez la recherche.",
+             "No verification code for \(domain). Use search.",
+             "Ningún código de verificación para \(domain). Use la búsqueda.")
     }
 
     static func describe(_ error: Error) -> String {
