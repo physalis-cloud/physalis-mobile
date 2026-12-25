@@ -61,6 +61,9 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     private var siteEntries: [PhysalisAPI.Item] = []
     /// Création lancée : un second toucher en ferait une deuxième.
     private var creating = false
+    /// Le site a exclu une passkey que Physalis a déjà : plus rien à créer, il
+    /// ne reste qu'à fermer (et à le dire au site, cf. `cancelTapped`).
+    private var alreadyRegistered = false
     private var mode = Mode.password
     private var domain: String?
     private var token: String?
@@ -73,6 +76,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     private var hasAppeared = false
     private var unlockPending = false
     private let retryButton = UIButton(type: .system)
+    private let cancelButton = UIButton(type: .system)
 
     private let domainLabel = UILabel()
     private let searchBar = UISearchBar()
@@ -115,7 +119,9 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     override func prepareInterface(forPasskeyRegistration registrationRequest: any ASCredentialRequest) {
         guard let request = registrationRequest as? ASPasskeyCredentialRequest,
               let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity else {
-            extensionContext.cancelRequest(withError: ASExtensionError(.failed))
+            // Dit à l'écran : fermer ici donnerait un bouton qui « ne fait rien ».
+            loadViewIfNeeded()
+            setStatus(Text.unreadableRegistration, loading: false)
             return
         }
         var excluded: [Data] = []
@@ -434,12 +440,13 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
                     attestationObject: created.attestationObject
                 ))
             } catch PhysalisAPI.APIError.refused("excluded_credential") {
-                // Le site sait déjà que ce compte a une passkey ici.
-                if #available(iOS 18.0, *) {
-                    extensionContext.cancelRequest(withError: ASExtensionError(.matchedExcludedCredential))
-                } else {
-                    setStatus(Text.passkeyExists, loading: false)
-                }
+                // Dit ici AVANT de fermer : beaucoup de sites n'affichent rien.
+                alreadyRegistered = true
+                searchBar.resignFirstResponder()
+                searchBar.isHidden = true
+                cancelButton.setTitle(Text.close, for: .normal)
+                setStatus(Text.passkeyExists, loading: false)
+                tableView.reloadData()
             } catch {
                 setStatus(Text.describe(error), loading: false)
             }
@@ -470,6 +477,10 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     }
 
     @objc private func cancelTapped() {
+        if alreadyRegistered, #available(iOS 18.0, *) {
+            extensionContext.cancelRequest(withError: ASExtensionError(.matchedExcludedCredential))
+            return
+        }
         extensionContext.cancelRequest(withError: NSError(
             domain: ASExtensionErrorDomain,
             code: ASExtensionError.userCanceled.rawValue
@@ -479,6 +490,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     // MARK: - Liste
 
     private var sections: [Section] {
+        if alreadyRegistered { return [] }
         if isSearching { return [.search] }
         if mode == .passkeyRegistration {
             // Rien à toucher tant que le jeton n'est pas lu.
@@ -598,15 +610,14 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         domainLabel.font = .preferredFont(forTextStyle: .subheadline)
         domainLabel.textColor = .secondaryLabel
 
-        let cancel = UIButton(type: .system)
-        cancel.setTitle(Text.cancel, for: .normal)
-        cancel.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
+        cancelButton.setTitle(Text.cancel, for: .normal)
+        cancelButton.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
 
         let titles = UIStackView(arrangedSubviews: [titleLabel, domainLabel])
         titles.axis = .vertical
         titles.spacing = 2
 
-        let header = UIStackView(arrangedSubviews: [titles, spinner, cancel])
+        let header = UIStackView(arrangedSubviews: [titles, spinner, cancelButton])
         header.alignment = .center
         header.spacing = 12
         spinner.hidesWhenStopped = true
@@ -679,6 +690,7 @@ private enum Text {
     static var unlocking: String { pick("Déverrouillage…", "Unlocking…", "Desbloqueando…") }
     static var loading: String { pick("Chargement…", "Loading…", "Cargando…") }
     static var cancel: String { pick("Annuler", "Cancel", "Cancelar") }
+    static var close: String { pick("Fermer", "Close", "Cerrar") }
     static var noDomain: String { pick("Aucun site indiqué", "No site provided", "Ningún sitio indicado") }
     static var searchPlaceholder: String { pick("Rechercher dans Physalis", "Search Physalis", "Buscar en Physalis") }
     static var searchHint: String { pick("Recherchez l'identifiant à utiliser.", "Search for the login to use.", "Busque el acceso que desea usar.") }
@@ -730,6 +742,12 @@ private enum Text {
         pick("Cette clé d'accès n'est plus dans Physalis.",
              "This passkey is no longer in Physalis.",
              "Esta clave de acceso ya no está en Physalis.")
+    }
+
+    static var unreadableRegistration: String {
+        pick("Physalis n'a pas pu lire la demande de clé d'accès envoyée par iOS.",
+             "Physalis could not read the passkey request sent by iOS.",
+             "Physalis no pudo leer la solicitud de clave de acceso enviada por iOS.")
     }
 
     static var passkeyExists: String {
