@@ -66,6 +66,10 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     private var alreadyRegistered = false
     private var mode = Mode.password
     private var domain: String?
+    /// Autres domaines transmis par iOS pour la même page, après `domain`.
+    private var otherDomains: [String] = []
+    /// Au plus autant de domaines cherchés : une ligne d'audit par appel.
+    private static let maxDomains = 5
     private var token: String?
     private var matches: [PhysalisAPI.Credential] = []
     private var inventory: [PhysalisAPI.Item]?
@@ -153,8 +157,13 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     private func openList(for serviceIdentifiers: [ASCredentialServiceIdentifier], mode: Mode) {
         self.mode = mode
         loadViewIfNeeded()
-        domain = serviceIdentifiers.lazy.compactMap(Self.host(of:)).first
-        domainLabel.text = domain ?? Text.noDomain
+        var domains: [String] = []
+        for host in serviceIdentifiers.compactMap(Self.host(of:)) where !domains.contains(host) {
+            domains.append(host)
+        }
+        domain = domains.first
+        otherDomains = Array(domains.dropFirst().prefix(Self.maxDomains - 1))
+        domainLabel.text = domain == nil ? Text.noDomain : domainList
         requestUnlock()
     }
 
@@ -303,7 +312,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         }
         setStatus(Text.loading, loading: true)
         do {
-            matches = try await PhysalisAPI.match(domain: domain, token: token).filter(isUsable)
+            matches = try await findMatches(in: [domain] + otherDomains, token: token)
             if let wanted = pendingRecordId {
                 pendingRecordId = nil
                 if let credential = matches.first(where: { $0.id == wanted }) {
@@ -314,11 +323,30 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
                 // retombe sur la liste du site.
             }
             let empty = matches.isEmpty && passkeys.isEmpty
-            setStatus(passkeyFailure ?? (empty ? noMatchText(domain) : nil), loading: false)
+            setStatus(passkeyFailure ?? (empty ? noMatchText(domainList ?? domain) : nil), loading: false)
         } catch {
             setStatus(Text.describe(error), loading: false)
         }
         tableView.reloadData()
+    }
+
+    /// Un site peut en couvrir plusieurs (amazon.es et amazon.fr) : tous sont
+    /// cherchés, sans doublon. L'échec d'un domaine ne cache pas les autres.
+    private func findMatches(in domains: [String], token: String) async throws -> [PhysalisAPI.Credential] {
+        var found: [PhysalisAPI.Credential] = []
+        var failure: Error?
+        for domain in domains {
+            do {
+                for credential in try await PhysalisAPI.match(domain: domain, token: token)
+                where isUsable(credential) && !found.contains(where: { $0.id == credential.id }) {
+                    found.append(credential)
+                }
+            } catch {
+                failure = failure ?? error
+            }
+        }
+        if found.isEmpty, let failure = failure { throw failure }
+        return found
     }
 
     private func loadInventoryIfNeeded() async {
@@ -457,6 +485,11 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         mode == .oneTimeCode ? credential.totp != nil : !credential.password.isEmpty
     }
 
+    /// Tous les domaines cherchés, pour l'affichage.
+    private var domainList: String? {
+        domain.map { ([$0] + otherDomains).joined(separator: ", ") }
+    }
+
     private func noMatchText(_ domain: String) -> String {
         mode == .oneTimeCode ? Text.noCode(domain) : Text.noMatch(domain)
     }
@@ -578,7 +611,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
     func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
         guard token != nil else { return }
         if !isSearching {
-            setStatus(mode != .passkeyRegistration && matches.isEmpty && passkeys.isEmpty && domain != nil ? noMatchText(domain ?? "") : nil, loading: false)
+            setStatus(mode != .passkeyRegistration && matches.isEmpty && passkeys.isEmpty && domain != nil ? noMatchText(domainList ?? "") : nil, loading: false)
             tableView.reloadData()
             return
         }
@@ -609,6 +642,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
 
         domainLabel.font = .preferredFont(forTextStyle: .subheadline)
         domainLabel.textColor = .secondaryLabel
+        domainLabel.numberOfLines = 2
 
         cancelButton.setTitle(Text.cancel, for: .normal)
         cancelButton.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
