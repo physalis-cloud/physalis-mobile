@@ -145,6 +145,8 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         loadViewIfNeeded()
         domain = identity.relyingPartyIdentifier
         domainLabel.text = Text.newPasskey(identity.userName, identity.relyingPartyIdentifier)
+        // iOS a pu afficher la table avant cet appel, avec les sections de connexion.
+        reloadTable()
         requestUnlock()
     }
 
@@ -304,7 +306,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
             } catch {
                 passkeyFailure = Text.describe(error)
             }
-            tableView.reloadData()
+            reloadTable()
         }
         guard let domain = domain ?? passkeyRequest?.rpId else {
             setStatus(Text.searchHint, loading: false)
@@ -327,7 +329,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         } catch {
             setStatus(Text.describe(error), loading: false)
         }
-        tableView.reloadData()
+        reloadTable()
     }
 
     /// Un site peut en couvrir plusieurs (amazon.es et amazon.fr) : tous sont
@@ -376,7 +378,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         if isSearching && inventory != nil {
             setStatus(searchResults.isEmpty ? Text.noSearchResult : nil, loading: false)
         }
-        tableView.reloadData()
+        reloadTable()
     }
 
     private func choose(_ item: PhysalisAPI.Item) {
@@ -433,7 +435,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         siteEntries = (inventory ?? []).filter {
             $0.domain == registration.rpId || $0.domain.hasSuffix("." + registration.rpId)
         }
-        tableView.reloadData()
+        reloadTable()
     }
 
     /// `entry` nil : nouvelle entrée au nom du site.
@@ -474,7 +476,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
                 searchBar.isHidden = true
                 cancelButton.setTitle(Text.close, for: .normal)
                 setStatus(Text.passkeyExists, loading: false)
-                tableView.reloadData()
+                reloadTable()
             } catch {
                 setStatus(Text.describe(error), loading: false)
             }
@@ -522,7 +524,18 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
 
     // MARK: - Liste
 
-    private var sections: [Section] {
+    /// Sections AFFICHÉES. Changées par `reloadTable` seulement : la table garde
+    /// leur nombre en mémoire jusqu'à `reloadData`. Calculées à la volée, elles
+    /// passaient de deux à zéro au début d'une création de passkey, et l'en-tête
+    /// d'une section disparue faisait planter l'extension dès l'ouverture.
+    private var sections: [Section] = [.passkeys, .logins]
+
+    private func reloadTable() {
+        sections = currentSections
+        tableView.reloadData()
+    }
+
+    private var currentSections: [Section] {
         if alreadyRegistered { return [] }
         if isSearching { return [.search] }
         if mode == .passkeyRegistration {
@@ -612,7 +625,7 @@ class CredentialProviderViewController: ASCredentialProviderViewController,
         guard token != nil else { return }
         if !isSearching {
             setStatus(mode != .passkeyRegistration && matches.isEmpty && passkeys.isEmpty && domain != nil ? noMatchText(domainList ?? "") : nil, loading: false)
-            tableView.reloadData()
+            reloadTable()
             return
         }
         Task {
